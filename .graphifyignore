@@ -1,0 +1,43 @@
+# Scope to the backend harness (api/, mcp_servers/, agent_plugin/, scripts/).
+# graphify ignores .gitignore, and this fork carries a 319M venv + heavy
+# tests/docs/static — exclude all of it or the graph explodes.
+
+# Python env (319M) / caches
+venv/
+.venv/
+**/__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+
+# Heavy non-architecture trees
+tests/
+docs/
+archive/
+node_modules/
+
+# Frontend: keep the app JS (ui/panels/sessions/messages/boot/...), drop only
+# third-party libs and the giant translation-string data file.
+static/vendor/
+static/i18n.js
+
+# Tooling / vcs / self
+.git/
+graphify-out/
+*.bak
+*.bak.*
+
+# Images / screenshots / binaries
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.svg
+*.ico
+screenshot-*.png
+full-UI.png
+
+# Secrets
+.env
+.env.*

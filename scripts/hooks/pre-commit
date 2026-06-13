@@ -1,0 +1,14 @@
+#!/bin/sh
+# Pre-commit guard: keep non-English i18n locales in parity with `en`.
+#
+# Runs ONLY when static/i18n.js is staged, so normal commits aren't slowed.
+# Blocks the commit if any locale is missing an English key — catching the
+# drift BEFORE it becomes a red CI run / failure email. Bypass once (e.g. for
+# intentional WIP) with `git commit --no-verify`.
+#
+# Enable in a fresh clone:  git config core.hooksPath scripts/hooks
+root=$(git rev-parse --show-toplevel)
+if git diff --cached --name-only --diff-filter=ACM | grep -q '^static/i18n\.js$'; then
+    python3 "$root/scripts/i18n_parity.py" --quiet || exit 1
+fi
+exit 0

@@ -1,0 +1,7 @@
+{
+  "name": "claude-webui-skills",
+  "version": "0.1.0",
+  "description": "Local skill plugin for the Claude WebUI agent. Ships empty — populate it with your own Claude Code skills/commands (see agent_plugin/skills/README.md or run scripts/import-skills.sh). Loaded as a local plugin so no user-level settings or hooks are pulled into the WebUI.",
+  "author": { "name": "Claude Hub" },
+  "license": "MIT"
+}

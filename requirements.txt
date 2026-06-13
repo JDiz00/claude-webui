@@ -1,0 +1,22 @@
+# Hermes Web UI -- minimal Python dependencies
+# The server uses PyYAML plus cryptography for optional local passkey/WebAuthn support.
+# All heavy ML/agent deps live in the Hermes agent venv.
+#
+# OPTIONAL: the Edge TTS speech engine (Settings -> Voice -> TTS Engine -> "Edge TTS")
+# needs `edge-tts`. It is intentionally NOT a hard dependency — the /api/tts
+# endpoint returns 503 with an install hint when it's absent. Install it only if
+# you want server-side Microsoft neural voices:  pip install edge-tts
+pyyaml>=6.0
+cryptography>=42.0
+
+# Cron scheduler: the Tasks panel imports the Hermes gateway's cron module
+# (cron/jobs.py) to compute a recurring job's next run after a manual "Run now".
+# Without croniter that path raises and falsely flags the job as errored, even
+# though the run itself succeeded. Pinned to match the gateway (croniter==6.0.0).
+croniter==6.0.0
+
+# Phase 1 (claude-webui): Claude Agent SDK — Claude is the chat harness.
+# Drives ClaudeSDKClient turns (see api/claude_harness.py). Subscription/OAuth
+# auth by default via the local `claude` CLI login; AGENT_AUTH_MODE=api_key opts
+# into per-token billing.
+claude-agent-sdk>=0.2.87
