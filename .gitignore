@@ -82,3 +82,7 @@ package-lock.json
 /agent_plugin/commands/*
 !/agent_plugin/skills/README.md
 !/agent_plugin/commands/README.md
+
+# README screenshots — force-include (overrides the docs/* and screenshot-*.png ignores above)
+!docs/images/
+!docs/images/**
