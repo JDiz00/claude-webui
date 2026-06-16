@@ -172,9 +172,19 @@ class TestLiveModelFetching:
         )
 
     def test_live_models_handler_has_ssrf_guard(self):
-        """_handle_live_models must guard against SSRF (private IP access)."""
-        assert "ssrf_blocked" in ROUTES_PY or ("is_private" in ROUTES_PY and "live" in ROUTES_PY), (
-            "_handle_live_models must have SSRF protection for private IP ranges (#375)"
+        """_handle_live_models must SSRF-guard the config-supplied custom base_url (#375).
+
+        The custom-provider base_url is read from saved config and fetched
+        server-side, so it must pass the shared outbound SSRF guard — which
+        blocks link-local/cloud-metadata hosts and rejects query/fragment
+        path-neutralization — before urlopen. (Hardened during SSRF review;
+        previously this assertion matched the onboarding gates' `is_private`
+        text by accident and gave a false pass.)
+        """
+        assert "outbound_url_block_reason" in ROUTES_PY, (
+            "_handle_live_models must call the shared SSRF guard "
+            "(api.onboarding.outbound_url_block_reason) on the config-supplied "
+            "custom-provider base_url before urlopen (#375)"
         )
 
     def test_live_models_all_providers_handled_via_agent(self):
@@ -316,3 +326,73 @@ class TestGeminiModelIds:
             f"gemini-3-pro-preview appears {count_bare} time(s) in config.py — "
             "it was shut down March 9 2026, use gemini-3.1-pro-preview (#669)"
         )
+
+
+# ── SSRF guard behavioral tests (security) ───────────────
+
+class TestOutboundSSRFGuardBehavior:
+    """Behavioral tests for api.onboarding.outbound_url_block_reason — the shared
+    guard used by the onboarding probe and the live-models custom-provider fetch.
+    Source-grep tests can't prove a guard blocks; these call it directly."""
+
+    def test_blocks_metadata_and_linklocal_literals(self):
+        from api.onboarding import outbound_url_block_reason as g
+        for url in (
+            "http://169.254.169.254/v1",                 # link-local
+            "http://169.254.169.254/a/b?x=",             # query-neutralization attempt
+            "http://[fd00:ec2::254]/v1",                 # AWS IPv6 IMDS (ULA)
+            "http://[::ffff:169.254.169.254]/v1",        # IPv4-mapped IPv6
+            "http://0.0.0.0/v1",                         # unspecified
+            "http://metadata.google.internal/v1",        # GCP metadata hostname
+            "http://localhost:11434/v1#frag",            # fragment-neutralization attempt
+        ):
+            assert g(url), f"guard must block {url!r}"
+
+    def test_allows_local_llm_targets(self):
+        from api.onboarding import outbound_url_block_reason as g
+        for url in (
+            "http://127.0.0.1:11434/v1",
+            "http://192.168.1.50:1234/v1",
+            "http://localhost:11434/v1",
+        ):
+            assert g(url) is None, f"guard must allow local-LLM {url!r}"
+
+    def test_blocks_dns_name_resolving_to_linklocal(self):
+        """A hostname whose record points at link-local must be blocked — no
+        literal-only bypass (the HIGH from security review)."""
+        import api.onboarding as ob
+        orig = ob.socket.getaddrinfo
+        ob.socket.getaddrinfo = lambda host, *a, **k: (
+            [(2, 1, 6, "", ("169.254.169.254", 0))] if host == "evil.invalid"
+            else orig(host, *a, **k)
+        )
+        try:
+            assert ob.outbound_url_block_reason("http://evil.invalid/v1") == "base_url host is not allowed"
+        finally:
+            ob.socket.getaddrinfo = orig
+
+    def test_live_models_guards_custom_fetch_before_urlopen(self):
+        """_handle_live_models must compute the SSRF block reason and only urlopen
+        when it is falsy (ordering, not just symbol presence), and fetch through
+        the no-redirect opener so a 302 can't bounce past the guard."""
+        seg = ROUTES_PY[ROUTES_PY.find("def _handle_live_models("):]
+        guard_pos = seg.find("outbound_url_block_reason")
+        gated_call = seg.find("_api_key and not _ssrf_reason")
+        assert guard_pos != -1, "live-models must call outbound_url_block_reason"
+        assert gated_call != -1 and gated_call > guard_pos, (
+            "live-models must gate the urlopen on a falsy SSRF block reason"
+        )
+        assert "no_redirect_opener" in seg, (
+            "live-models custom fetch must use the no-redirect opener so a redirect "
+            "cannot escape the SSRF guard to a metadata host"
+        )
+
+    def test_no_redirect_opener_refuses_3xx(self):
+        """no_redirect_opener() must not follow redirects — a 302 could bounce a
+        validated base_url to a link-local/metadata host."""
+        from api.onboarding import no_redirect_opener, _NoRedirectHandler
+        op = no_redirect_opener()
+        handlers = [h for h in op.handlers if isinstance(h, _NoRedirectHandler)]
+        assert handlers, "opener must include the no-redirect handler"
+        # redirect_request returning None => urllib raises HTTPError instead of following.
+        assert handlers[0].redirect_request(None, None, 302, "Found", {}, "http://169.254.169.254/") is None

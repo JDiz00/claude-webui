@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import ipaddress
 import socket
 import urllib.error
 import urllib.request
@@ -312,6 +313,20 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _PROBE_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def no_redirect_opener():
+    """Return an opener that refuses HTTP redirects.
+
+    Shared SSRF hardening for outbound provider fetches: a redirect can bounce a
+    base_url that already passed outbound_url_block_reason() to a link-local /
+    cloud-metadata host, escaping the validation. Callers that validated the
+    initial URL must fetch through this so a 3xx cannot reach an internal target.
+    (security review: live-models redirect residual.)
+    """
+    return _PROBE_OPENER
+
+
 _DNS_ONLY_TEST_TLDS = frozenset({"invalid", "test", "example"})
 
 
@@ -350,6 +365,89 @@ def _probe_failure_is_dns(exc, hostname: str | None) -> bool:
     ):
         return True
     return _hostname_uses_reserved_dns_tld(hostname)
+
+
+_BLOCKED_HOSTNAMES = frozenset({"metadata.google.internal", "metadata"})
+# Cloud-metadata IPs NOT caught by the range predicates: AWS IPv6 IMDS
+# (fd00:ec2::254) is a ULA (is_private), which we otherwise allow.
+_BLOCKED_METADATA_IPS = frozenset({"169.254.169.254", "fd00:ec2::254"})
+
+
+def _ip_is_ssrf_blocked(ip) -> bool:
+    """True if an IP must not be fetched server-side (link-local/metadata/etc.).
+
+    Private and loopback ranges are intentionally NOT blocked (self-hosted
+    local-LLM providers are the legitimate target).  IPv4-mapped IPv6
+    (``::ffff:a.b.c.d``) is folded to the embedded IPv4 before the checks so a
+    mapped link-local address cannot slip past the IPv6 range predicates.
+    """
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    if str(ip) in _BLOCKED_METADATA_IPS:
+        return True
+    return ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified
+
+
+def outbound_url_block_reason(base_url: str) -> str | None:
+    """Return a human reason if ``base_url`` is unsafe to fetch server-side, else None.
+
+    Shared SSRF guard for outbound provider probes/fetches (onboarding probe +
+    live-models custom-provider fetch).  Security review.
+
+    Rejects:
+      * non-http(s) schemes,
+      * a missing host,
+      * a query string or fragment — these can neutralize a path the caller
+        appends (e.g. ``/models``) and aim the real request at an arbitrary
+        path such as the cloud-metadata IAM-credentials endpoint,
+      * link-local / cloud-metadata hosts (``169.254.0.0/16``,
+        ``metadata.google.internal``), which are never a valid provider target.
+
+    Private / loopback ranges are ALLOWED on purpose — self-hosted Ollama /
+    LM Studio / vLLM / custom local providers are the legitimate use case, and
+    the surface is an authenticated user (see ``probe_provider_endpoint``).
+    """
+    parsed = urlparse(base_url or "")
+    if parsed.scheme not in {"http", "https"}:
+        return "base_url must start with http:// or https://"
+    if not parsed.hostname:
+        return "base_url has no host"
+    if parsed.query or parsed.fragment:
+        return "base_url must not contain a query string or fragment"
+    host = parsed.hostname.strip().rstrip(".").lower()
+    if host in _BLOCKED_HOSTNAMES:
+        return "base_url host is not allowed"
+    # Check the host's IP(s).  An IP literal is checked directly.  A DNS name is
+    # RESOLVED and EVERY resolved address is checked — otherwise an attacker
+    # registers a domain whose A/AAAA record points at a link-local / metadata
+    # address and bypasses a literal-only check (flagged HIGH by automated +
+    # security review).  Private/loopback stay allowed (local-LLM UX).
+    # Residual: a DNS-rebind between this resolve and urlopen's connect is not
+    # fully closed; the query/fragment rejection above is the real backstop
+    # (it stops the appended `/models` being neutralized into a metadata path),
+    # and the probe path additionally refuses redirects.
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        return "base_url host is not allowed" if _ip_is_ssrf_blocked(literal) else None
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror:
+        # Unresolvable host is not an SSRF target, and forcing it to "invalid_url"
+        # here would preempt the probe's proper `dns` error classification. Let it
+        # through; the downstream fetch reports the DNS failure cleanly.
+        return None
+    for _family, _type, _proto, _canon, sockaddr in infos:
+        try:
+            resolved = ipaddress.ip_address(sockaddr[0])
+        except ValueError:
+            continue
+        if _ip_is_ssrf_blocked(resolved):
+            return "base_url host is not allowed"
+    return None
 
 
 def probe_provider_endpoint(
@@ -394,15 +492,15 @@ def probe_provider_endpoint(
     if not base_url:
         return {"ok": False, "error": "invalid_url", "detail": "base_url is required"}
 
+    # SSRF hardening (security review) — scheme/host validation +
+    # block link-local/cloud-metadata + reject query/fragment.  See
+    # outbound_url_block_reason for the threat model (the appended `/models`
+    # could otherwise be neutralized by a `?x=` suffix to reach IMDS).
+    _block = outbound_url_block_reason(base_url)
+    if _block:
+        return {"ok": False, "error": "invalid_url", "detail": _block}
+
     parsed = urlparse(base_url)
-    if parsed.scheme not in {"http", "https"}:
-        return {
-            "ok": False,
-            "error": "invalid_url",
-            "detail": "base_url must start with http:// or https://",
-        }
-    if not parsed.hostname:
-        return {"ok": False, "error": "invalid_url", "detail": "base_url has no host"}
 
     # Build the probe URL.  OpenAI-compatible servers expose /v1/models or
     # /models.  Most users supply a base URL ending in /v1, so we just append

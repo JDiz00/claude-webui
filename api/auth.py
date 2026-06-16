@@ -6,6 +6,7 @@ password in Settings, or registering passkeys and then going passwordless.
 import hashlib
 import hmac
 import http.cookies
+import ipaddress
 import json
 import logging
 import os
@@ -353,6 +354,38 @@ def are_passkeys_enabled() -> bool:
 def is_auth_enabled() -> bool:
     """True if password auth or passkey-only auth is configured."""
     return is_password_auth_enabled() or are_passkeys_enabled()
+
+
+def request_is_local(handler) -> bool:
+    """True if the request originates from a loopback or private address.
+
+    Used by the no-auth onboarding gates (setup / probe / oauth) to allow
+    local-network access when password auth is not configured.
+
+    Security (security review): ``X-Forwarded-For`` / ``X-Real-IP``
+    are attacker-controllable on any direct connection, so honoring them
+    unconditionally lets a client on a publicly-bound, auth-disabled server
+    bypass the gate with ``X-Forwarded-For: 127.0.0.1``.  We therefore trust
+    forwarded headers ONLY when the operator explicitly opts into a
+    reverse-proxy deployment via ``HERMES_WEBUI_TRUST_PROXY=1``; otherwise we
+    trust only the real socket peer (``handler.client_address``), which a
+    remote client cannot forge.  Docker bridge (172.16/12) and same-host
+    reverse proxies already present a private/loopback socket addr, so the
+    default path keeps working for them.
+    """
+    raw = handler.client_address[0]
+    ip_str = raw
+    # Only an explicit truthy value enables proxy trust — `=0`/`=false` must NOT
+    # (a bare getenv() truthiness check would treat "0" as enabled). Reviewer-flagged.
+    if os.getenv("HERMES_WEBUI_TRUST_PROXY", "").strip().lower() in {"1", "true", "yes", "on"}:
+        xff = handler.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        xri = handler.headers.get("X-Real-IP", "").strip()
+        ip_str = xff or xri or raw
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return addr.is_loopback or addr.is_private
 
 
 def verify_password(plain: str) -> bool:

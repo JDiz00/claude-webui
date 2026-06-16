@@ -7041,19 +7041,10 @@ def handle_post(handler, parsed) -> bool:
         return True
 
     if parsed.path == "/api/onboarding/oauth/start":
-        from api.auth import is_auth_enabled
+        from api.auth import is_auth_enabled, request_is_local
         import os as _os
         if not is_auth_enabled() and not _os.getenv("HERMES_WEBUI_ONBOARDING_OPEN"):
-            import ipaddress
-            try:
-                _xff = handler.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-                _xri = handler.headers.get("X-Real-IP", "").strip()
-                _raw = handler.client_address[0]
-                addr = ipaddress.ip_address(_xff or _xri or _raw)
-                is_local = addr.is_loopback or addr.is_private
-            except ValueError:
-                is_local = False
-            if not is_local:
+            if not request_is_local(handler):
                 return bad(handler, "Onboarding OAuth is only available from local networks when auth is not enabled. To bypass this on a remote server, set HERMES_WEBUI_ONBOARDING_OPEN=1.", 403)
         try:
             return j(handler, start_onboarding_oauth_flow(body), extra_headers={"Cache-Control": "no-store"})
@@ -7070,27 +7061,16 @@ def handle_post(handler, parsed) -> bool:
 
     if parsed.path == "/api/onboarding/setup":
         # Writing API keys to disk - restrict to local/private networks unless auth is active.
-        # In Docker, requests arrive from the bridge network (172.x.x.x), not 127.0.0.1,
-        # even when the user accesses via localhost:8787 on the host.
-        # Behind a reverse proxy (nginx/Caddy/Traefik) or SSH tunnel, X-Forwarded-For
-        # carries the real origin IP — read it first before falling back to the raw socket addr.
-        # HERMES_WEBUI_ONBOARDING_OPEN=1 lets operators on remote servers explicitly bypass
-        # the check when they control network access themselves (e.g. firewall + VPN).
-        from api.auth import is_auth_enabled
+        # Docker bridge (172.x) and same-host reverse proxies already present a
+        # private/loopback socket addr, so the default path works for them.
+        # Forwarded headers (X-Forwarded-For/X-Real-IP) are spoofable by a direct
+        # client and are only trusted when the operator sets HERMES_WEBUI_TRUST_PROXY=1
+        # (see api.auth.request_is_local). HERMES_WEBUI_ONBOARDING_OPEN=1 lets remote
+        # operators bypass entirely when they control network access (firewall + VPN).
+        from api.auth import is_auth_enabled, request_is_local
         import os as _os
         if not is_auth_enabled() and not _os.getenv("HERMES_WEBUI_ONBOARDING_OPEN"):
-            import ipaddress
-            try:
-                # Prefer forwarded headers set by reverse proxies
-                _xff = handler.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-                _xri = handler.headers.get("X-Real-IP", "").strip()
-                _raw = handler.client_address[0]
-                _ip_str = _xff or _xri or _raw
-                addr = ipaddress.ip_address(_ip_str)
-                is_local = addr.is_loopback or addr.is_private
-            except ValueError:
-                is_local = False
-            if not is_local:
+            if not request_is_local(handler):
                 return bad(handler, "Onboarding setup is only available from local networks when auth is not enabled. To bypass this on a remote server, set HERMES_WEBUI_ONBOARDING_OPEN=1.", 403)
         try:
             return j(handler, apply_onboarding_setup(body))
@@ -7109,20 +7089,10 @@ def handle_post(handler, parsed) -> bool:
         # Read-only: no config.yaml or .env writes happen here.  Same local-
         # network gate as /api/onboarding/setup (also writing-adjacent in
         # spirit because it carries an api_key the user typed).
-        from api.auth import is_auth_enabled
+        from api.auth import is_auth_enabled, request_is_local
         import os as _os
         if not is_auth_enabled() and not _os.getenv("HERMES_WEBUI_ONBOARDING_OPEN"):
-            import ipaddress
-            try:
-                _xff = handler.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-                _xri = handler.headers.get("X-Real-IP", "").strip()
-                _raw = handler.client_address[0]
-                _ip_str = _xff or _xri or _raw
-                addr = ipaddress.ip_address(_ip_str)
-                is_local = addr.is_loopback or addr.is_private
-            except ValueError:
-                is_local = False
-            if not is_local:
+            if not request_is_local(handler):
                 return bad(handler, "Onboarding probe is only available from local networks when auth is not enabled. To bypass this on a remote server, set HERMES_WEBUI_ONBOARDING_OPEN=1.", 403)
         provider = str((body or {}).get("provider") or "").strip().lower()
         base_url = str((body or {}).get("base_url") or "")
@@ -8936,7 +8906,7 @@ def _handle_media(handler, parsed):
     # Hermes root in its own right, so a sibling/other profile's sensitive subdirs
     # + secret files are denied — WITHOUT denying the whole `profiles` container
     # (which would block a legit named-profile workspace at
-    # <root>/profiles/<name>/workspace/). (Codex review #3234.)
+    # <root>/profiles/<name>/workspace/). (security review #3234.)
     _profile_roots = []
     for _root in list(_hermes_roots):
         _profiles_dir = (_root / "profiles")
@@ -8952,7 +8922,7 @@ def _handle_media(handler, parsed):
     _hermes_roots.extend(_profile_roots)
 
     # Case-insensitive path helpers so STATE.DB / Sessions/ casing variants
-    # cannot bypass the deny on macOS/Windows filesystems (Codex review #3234).
+    # cannot bypass the deny on macOS/Windows filesystems (security review #3234).
     def _norm(p):
         return os.path.normcase(str(Path(p).resolve())).casefold()
     def _within_ci(child, root):
@@ -8974,14 +8944,14 @@ def _handle_media(handler, parsed):
     # expose sessions/memories/profiles/etc. We do NOT deny STATE_DIR itself
     # wholesale: the default workspace lives at STATE_DIR/workspace, and that is
     # legitimate user media — direct sensitive files there are still caught by
-    # the filename denies below. (Codex review #3234.)
+    # the filename denies below. (security review #3234.)
     _deny_dirs = []
     for _root in _hermes_roots:
         for _sub in _DENY_SUBDIRS:
             _deny_dirs.append((_root / _sub).resolve())
         # Per-profile WebUI state lives at <root>/webui_state (api/workspace.py),
         # so its state subdirs (<root>/webui_state/sessions, etc.) must be denied
-        # too — they are NOT direct children of <root>. (Codex review #3234.)
+        # too — they are NOT direct children of <root>. (security review #3234.)
         _ws_state = (_root / "webui_state")
         for _sub in _DENY_SUBDIRS:
             _deny_dirs.append((_ws_state / _sub).resolve())
@@ -9037,7 +9007,7 @@ def _handle_media(handler, parsed):
         # Exact secret/state basenames, plus atomic-write temp files for those
         # (api/auth.py and api/passkeys.py write via a `tmp*.<name>.tmp` / `tmp*.tmp`
         # sidecar then rename) — deny those suffixes too so a momentary temp file
-        # cannot be fetched. (Codex review #3234.)
+        # cannot be fetched. (security review #3234.)
         _deny_tmp_suffixes = (".sessions.tmp", ".login_attempts.tmp",
                               ".passkeys.tmp", ".passkey_challenges.tmp")
         if _under_hermes_root and (
@@ -9654,11 +9624,20 @@ def _handle_live_models(handler, parsed):
                     _model_cfg = cfg.get("model", {})
                     _base_url = _model_cfg.get("base_url")
                     _api_key = _model_cfg.get("api_key")
-                if _base_url and _api_key:
+                # SSRF guard (#375, security review): _base_url comes
+                # from saved config, but a malicious/mistaken entry must not let the
+                # server reach link-local/cloud-metadata or use a query-neutralized
+                # path. Shared policy with the onboarding probe — private/loopback
+                # stay allowed for self-hosted providers.
+                from api.onboarding import outbound_url_block_reason as _ssrf_block
+                _ssrf_reason = _ssrf_block(_base_url) if _base_url else None
+                if _base_url and _api_key and _ssrf_reason:
+                    logger.warning("live-models: blocked custom base_url for %s (%s)", provider, _ssrf_reason)
+                if _base_url and _api_key and not _ssrf_reason:
                     try:
                         import urllib.request
                         import json
-                        
+
                         # Build the models endpoint URL
                         # AxonHub and similar OpenAI-compat endpoints serve /v1/models
                         _ep = _base_url.rstrip("/")
@@ -9673,9 +9652,13 @@ def _handle_live_models(handler, parsed):
                             headers={"Authorization": f"Bearer {_api_key}"},
                         )
                         
-                        with urllib.request.urlopen(_req, timeout=8) as _resp:
+                        # No-redirect opener: a 302 from the (config-supplied)
+                        # custom base_url must not bounce past the SSRF guard to a
+                        # link-local/metadata host. (security review)
+                        from api.onboarding import no_redirect_opener as _nro
+                        with _nro().open(_req, timeout=8) as _resp:
                             _body = json.loads(_resp.read())
-                        
+
                         # Parse response: {"data": [{"id": "model1", ...}, ...]}
                         if isinstance(_body, dict):
                             _data = _body.get("data", [])
